@@ -31,11 +31,18 @@ type cacheShard struct {
 	hashmapStats map[uint64]uint32
 	stats        Stats
 	cleanEnabled bool
+
+	// generation is the reset watermark of the shard. It is incremented by
+	// reset while the shard lock is held. Readers capture it together with the
+	// entry they read, so per-key metadata can never be attributed to a
+	// generation other than the one the entry was read from.
+	generation uint64
 }
 
 func (s *cacheShard) getWithInfo(key string, hashedKey uint64) (entry []byte, resp Response, err error) {
 	currentTime := uint64(s.clock.Epoch())
 	s.lock.RLock()
+	generation := s.generation
 	wrappedEntry, err := s.getWrappedEntry(hashedKey)
 	if err != nil {
 		s.lock.RUnlock()
@@ -55,12 +62,13 @@ func (s *cacheShard) getWithInfo(key string, hashedKey uint64) (entry []byte, re
 		resp.EntryStatus = Expired
 	}
 	s.lock.RUnlock()
-	s.hit(hashedKey)
+	s.hit(hashedKey, generation)
 	return entry, resp, nil
 }
 
 func (s *cacheShard) get(key string, hashedKey uint64) ([]byte, error) {
 	s.lock.RLock()
+	generation := s.generation
 	wrappedEntry, err := s.getWrappedEntry(hashedKey)
 	if err != nil {
 		s.lock.RUnlock()
@@ -76,7 +84,7 @@ func (s *cacheShard) get(key string, hashedKey uint64) ([]byte, error) {
 	}
 	entry := readEntry(wrappedEntry)
 	s.lock.RUnlock()
-	s.hit(hashedKey)
+	s.hit(hashedKey, generation)
 
 	return entry, nil
 }
@@ -301,8 +309,13 @@ func (s *cacheShard) cleanUp(currentTimestamp uint64) {
 	s.lock.Unlock()
 }
 
-func (s *cacheShard) getEntry(hashedKey uint64) ([]byte, error) {
+func (s *cacheShard) getEntry(generation uint64, hashedKey uint64) ([]byte, error) {
 	s.lock.RLock()
+
+	if s.generation != generation {
+		s.lock.RUnlock()
+		return nil, errStaleGeneration
+	}
 
 	entry, err := s.getWrappedEntry(hashedKey)
 	// copy entry
@@ -314,8 +327,14 @@ func (s *cacheShard) getEntry(hashedKey uint64) ([]byte, error) {
 	return newEntry, err
 }
 
-func (s *cacheShard) copyHashedKeys() (keys []uint64, next int) {
+func (s *cacheShard) copyHashedKeys(generation uint64) (keys []uint64, next int, err error) {
 	s.lock.RLock()
+
+	if s.generation != generation {
+		s.lock.RUnlock()
+		return nil, 0, errStaleGeneration
+	}
+
 	keys = make([]uint64, len(s.hashmap))
 
 	for key := range s.hashmap {
@@ -324,7 +343,7 @@ func (s *cacheShard) copyHashedKeys() (keys []uint64, next int) {
 	}
 
 	s.lock.RUnlock()
-	return keys, next
+	return keys, next, nil
 }
 
 func (s *cacheShard) removeOldestEntry(reason RemoveReason) error {
@@ -345,7 +364,7 @@ func (s *cacheShard) removeOldestEntry(reason RemoveReason) error {
 	return err
 }
 
-func (s *cacheShard) reset(config Config) {
+func (s *cacheShard) reset(config Config, generation uint64) {
 	var hashmapStatsCapacity int
 	if config.StatsEnabled {
 		hashmapStatsCapacity = config.initialShardSize()
@@ -355,6 +374,7 @@ func (s *cacheShard) reset(config Config) {
 	s.hashmapStats = make(map[uint64]uint32, hashmapStatsCapacity)
 	s.entryBuffer = make([]byte, config.MaxEntrySize+headersSizeInBytes)
 	s.entries.Reset()
+	s.generation = generation
 	s.lock.Unlock()
 }
 
@@ -404,11 +424,13 @@ func (s *cacheShard) getKeyMetadata(key uint64) Metadata {
 	}
 }
 
-func (s *cacheShard) hit(key uint64) {
+func (s *cacheShard) hit(key uint64, generation uint64) {
 	atomic.AddInt64(&s.stats.Hits, 1)
 	if s.statsEnabled {
 		s.lock.Lock()
-		s.hashmapStats[key]++
+		if s.generation == generation {
+			s.hashmapStats[key]++
+		}
 		s.lock.Unlock()
 	}
 }

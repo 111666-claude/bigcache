@@ -16,6 +16,15 @@ const ErrInvalidIteratorState = iteratorError("Iterator is in invalid state. Use
 // ErrCannotRetrieveEntry is reported when entry cannot be retrieved from underlying
 const ErrCannotRetrieveEntry = iteratorError("Could not retrieve entry from cache")
 
+// ErrIteratorInvalidated is reported when the cache was reset after the iterator
+// was created. An invalidated iterator never returns entries from the new
+// generation; it only reports that it is no longer usable.
+const ErrIteratorInvalidated = iteratorError("Iterator was invalidated by a cache reset")
+
+// errStaleGeneration is an internal sentinel used to detect that a shard lost
+// the generation the iterator was created against while it was being read.
+var errStaleGeneration = iteratorError("iterator generation is stale")
+
 var emptyEntryInfo = EntryInfo{}
 
 // EntryInfo holds informations about entry in the cache
@@ -57,54 +66,94 @@ type EntryInfoIterator struct {
 	elements         []uint64
 	elementsCount    int
 	valid            bool
+	// generation is the reset generation the iterator was created in. Once the
+	// cache (or any shard it reads from) moves past it, the iterator is stale
+	// and refuses to expose entries.
+	generation uint64
+	stale      bool
 }
 
-// SetNext moves to next element and returns true if it exists.
+// SetNext moves to next element and returns true if it exists. A false return
+// after a cache Reset means the iterator was invalidated and will never yield
+// entries again; Value reports ErrIteratorInvalidated in that case.
 func (it *EntryInfoIterator) SetNext() bool {
 	it.mutex.Lock()
+	defer it.mutex.Unlock()
 
-	it.valid = false
-	it.currentIndex++
-
-	if it.elementsCount > it.currentIndex {
-		it.valid = true
-
-		empty := it.setCurrentEntry()
-		it.mutex.Unlock()
-
-		if empty {
-			return it.SetNext()
-		}
-		return true
+	if it.stale {
+		return false
 	}
 
+	// Holding the reset barrier for the whole step guarantees that every entry
+	// returned here belongs to the iterator's generation: Reset cannot advance
+	// the generation while this call is reading shard state.
+	it.cache.resetMu.RLock()
+	defer it.cache.resetMu.RUnlock()
+
+	for {
+		it.valid = false
+
+		if it.cache.generation.Load() != it.generation {
+			it.invalidate()
+			return false
+		}
+
+		it.currentIndex++
+
+		if it.elementsCount > it.currentIndex {
+			empty, err := it.setCurrentEntry()
+			if err != nil {
+				it.invalidate()
+				return false
+			}
+			if empty {
+				continue
+			}
+			it.valid = true
+			return true
+		}
+
+		if !it.advanceShard() {
+			return false
+		}
+	}
+}
+
+// advanceShard snapshots the next non-empty shard belonging to the iterator's
+// generation. It returns false once all shards have been consumed.
+func (it *EntryInfoIterator) advanceShard() bool {
 	for i := it.currentShard + 1; i < it.cache.config.Shards; i++ {
-		it.elements, it.elementsCount = it.cache.shards[i].copyHashedKeys()
+		elements, count, err := it.cache.shards[i].copyHashedKeys(it.generation)
+		if err != nil {
+			it.invalidate()
+			return false
+		}
 
 		// Non empty shard - stick with it
-		if it.elementsCount > 0 {
-			it.currentIndex = 0
+		if count > 0 {
+			it.elements = elements
+			it.elementsCount = count
+			it.currentIndex = -1
 			it.currentShard = i
-			it.valid = true
-
-			empty := it.setCurrentEntry()
-			it.mutex.Unlock()
-
-			if empty {
-				return it.SetNext()
-			}
 			return true
 		}
 	}
-	it.mutex.Unlock()
 	return false
 }
 
-func (it *EntryInfoIterator) setCurrentEntry() bool {
-	var entryNotFound = false
-	entry, err := it.cache.shards[it.currentShard].getEntry(it.elements[it.currentIndex])
+func (it *EntryInfoIterator) invalidate() {
+	it.stale = true
+	it.valid = false
+	it.currentEntryInfo = emptyEntryInfo
+}
 
-	if err == ErrEntryNotFound {
+func (it *EntryInfoIterator) setCurrentEntry() (bool, error) {
+	var entryNotFound = false
+	entry, err := it.cache.shards[it.currentShard].getEntry(it.generation, it.elements[it.currentIndex])
+
+	if err == errStaleGeneration {
+		return false, err
+	} else if err == ErrEntryNotFound {
 		it.currentEntryInfo = emptyEntryInfo
 		entryNotFound = true
 	} else if err != nil {
@@ -121,23 +170,47 @@ func (it *EntryInfoIterator) setCurrentEntry() bool {
 		}
 	}
 
-	return entryNotFound
+	return entryNotFound, nil
 }
 
 func newIterator(cache *BigCache) *EntryInfoIterator {
-	elements, count := cache.shards[0].copyHashedKeys()
+	// Hold the reset barrier while capturing the generation and the first
+	// shard's snapshot, so a concurrent Reset cannot be observed half-applied.
+	cache.resetMu.RLock()
+	generation := cache.generation.Load()
+	elements, count, err := cache.shards[0].copyHashedKeys(generation)
+	cache.resetMu.RUnlock()
 
-	return &EntryInfoIterator{
+	it := &EntryInfoIterator{
 		cache:         cache,
 		currentShard:  0,
 		currentIndex:  -1,
 		elements:      elements,
 		elementsCount: count,
+		generation:    generation,
 	}
+	if err != nil {
+		it.invalidate()
+	}
+
+	return it
 }
 
-// Value returns current value from the iterator
+// Value returns current value from the iterator. It returns
+// ErrIteratorInvalidated after the cache has been reset.
 func (it *EntryInfoIterator) Value() (EntryInfo, error) {
+	it.mutex.Lock()
+	defer it.mutex.Unlock()
+
+	// Reset publishes the new generation before touching shards, so a single
+	// atomic check is enough to stop exposing the pre-reset snapshot.
+	if it.stale {
+		return emptyEntryInfo, ErrIteratorInvalidated
+	}
+	if it.cache.generation.Load() != it.generation {
+		it.invalidate()
+		return emptyEntryInfo, ErrIteratorInvalidated
+	}
 	if !it.valid {
 		return emptyEntryInfo, ErrInvalidIteratorState
 	}

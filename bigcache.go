@@ -3,6 +3,8 @@ package bigcache
 import (
 	"context"
 	"errors"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -21,6 +23,15 @@ type BigCache struct {
 	config     Config
 	shardMask  uint64
 	close      chan struct{}
+
+	// generation is the reset watermark of the whole cache. It is advanced by
+	// Reset before any shard is cleared and is copied by every iterator at
+	// creation, so iterators cannot silently cross a Reset boundary.
+	generation atomic.Uint64
+	// resetMu serializes Reset calls so all shards always converge on the same
+	// final generation. Iterators take a read lock while binding to a
+	// generation, so they never observe a half-applied reset.
+	resetMu sync.RWMutex
 }
 
 // Response will contain metadata about the entry for which GetWithInfo(key) was called
@@ -173,10 +184,19 @@ func (c *BigCache) Delete(key string) error {
 	return shard.del(hashedKey)
 }
 
-// Reset empties all cache shards
+// Reset empties all cache shards.
+//
+// Reset starts a new generation: any iterator created before the call stops
+// immediately instead of reading keys written after the reset, and per-key
+// metadata for the new generation starts from zero. Calling Reset repeatedly
+// is idempotent.
 func (c *BigCache) Reset() error {
+	c.resetMu.Lock()
+	defer c.resetMu.Unlock()
+
+	generation := c.generation.Add(1)
 	for _, shard := range c.shards {
-		shard.reset(c.config)
+		shard.reset(c.config, generation)
 	}
 	return nil
 }
