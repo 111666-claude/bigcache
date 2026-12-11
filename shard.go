@@ -33,12 +33,22 @@ type cacheShard struct {
 }
 
 func (s *cacheShard) getWithInfo(key string, hashedKey uint64) (entry []byte, resp Response, err error) {
+	entry, resp, _, err = s.getWithInfoMeta(key, hashedKey)
+	return entry, resp, err
+}
+
+// getWithInfoMeta is getWithInfo plus the entry's insertion timestamp read
+// from the same wrapped entry. The ordered multi-key reader uses it to report
+// a per-position TTL: the timestamp comes from the one lookup that already
+// produced the value and status, so a batch position never performs a second
+// read or accumulates stats twice.
+func (s *cacheShard) getWithInfoMeta(key string, hashedKey uint64) (entry []byte, resp Response, timestamp uint64, err error) {
 	currentTime := uint64(s.clock.Epoch())
 	s.lock.RLock()
 	wrappedEntry, err := s.getWrappedEntry(hashedKey)
 	if err != nil {
 		s.lock.RUnlock()
-		return nil, resp, err
+		return nil, resp, 0, err
 	}
 	if entryKey := readKeyFromEntry(wrappedEntry); key != entryKey {
 		s.lock.RUnlock()
@@ -46,16 +56,17 @@ func (s *cacheShard) getWithInfo(key string, hashedKey uint64) (entry []byte, re
 		if s.isVerbose {
 			s.logger.Printf("Collision detected. Both %q and %q have the same hash %x", key, entryKey, hashedKey)
 		}
-		return nil, resp, ErrEntryNotFound
+		return nil, resp, 0, ErrEntryNotFound
 	}
 
+	timestamp = readTimestampFromEntry(wrappedEntry)
 	entry = readEntry(wrappedEntry)
 	if s.isExpired(wrappedEntry, currentTime) {
 		resp.EntryStatus = Expired
 	}
 	s.lock.RUnlock()
 	s.hit(hashedKey)
-	return entry, resp, nil
+	return entry, resp, timestamp, nil
 }
 
 func (s *cacheShard) get(key string, hashedKey uint64) ([]byte, error) {
