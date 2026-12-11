@@ -8,11 +8,41 @@ GET         /api/v1/cache/{key}
 PUT         /api/v1/cache/{key}
 DELETE      /api/v1/cache/{key}
 
+# atomic bulk-write API.
+PUT         /api/v1/cache/batch
+
 # stats API.
 GET         /api/v1/stats
 ```
 
 The cache API is designed for ease-of-use caching and accepts any content type. The stats API will return hit and miss statistics about the cache since the last time the server was started - they will reset whenever the server is restarted.
+
+### Atomic bulk writes
+
+`PUT /api/v1/cache/batch` applies many key/value pairs with a single commit boundary. The request body is a JSON array; values are base64-encoded so arbitrary binary payloads survive JSON transport:
+
+```json
+[
+  {"key": "example-1", "value": "eWF5IQ=="},
+  {"key": "example-2", "value": "YW5vdGhlcg=="}
+]
+```
+
+The whole batch is either committed or rejected:
+
+- `201 Created` is returned only after every entry is published. Core `GET`,
+  HTTP `GET` and `stats` then all observe the same new generation.
+- A malformed body, an entry with an empty key, an invalid base64 value or an
+  empty array returns `400 Bad Request` without touching any existing entry:
+  values, TTLs and statistics stay at their pre-request state.
+- A broken request stream (the client disconnecting while the body is being
+  read) returns `500` and never publishes part of the batch. If the connection
+  is already gone once parsing finishes, the batch is abandoned with `503` so
+  an unacknowledged batch cannot commit.
+- A batch that would exceed the shard capacity returns `500` after a full
+  rollback.
+
+A key appearing more than once in one batch follows last-write-wins semantics. After correcting the item that made a request invalid, the same batch can be safely retried with a deterministic outcome.
 
 ### Notes for Operators
 

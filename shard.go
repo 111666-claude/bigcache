@@ -1,6 +1,7 @@
 package bigcache
 
 import (
+	"encoding/binary"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -147,6 +148,89 @@ func (s *cacheShard) set(key string, hashedKey uint64, entry []byte) error {
 		if s.removeOldestEntry(NoSpace) != nil {
 			s.lock.Unlock()
 			return errors.New("entry is bigger than max shard size")
+		}
+	}
+}
+
+// multiSetChange records the pre-transaction index of one key so an aborted
+// transaction can restore the exact state the shard was in before SetMulti.
+type multiSetChange struct {
+	hashedKey     uint64
+	previousIndex uint64 // index of the entry being overwritten, 0 for a new key
+	hadPrevious   bool
+}
+
+// beginMultiSet snapshots the current indices of the affected keys. The
+// caller must hold s.lock. The returned change list is per-shard and
+// deduplicated by hashed key.
+func (s *cacheShard) beginMultiSet(hashedKeys []uint64) []multiSetChange {
+	seen := make(map[uint64]struct{}, len(hashedKeys))
+	changes := make([]multiSetChange, 0, len(hashedKeys))
+	for _, hashedKey := range hashedKeys {
+		if _, ok := seen[hashedKey]; ok {
+			continue
+		}
+		seen[hashedKey] = struct{}{}
+		previousIndex := s.hashmap[hashedKey]
+		changes = append(changes, multiSetChange{
+			hashedKey:     hashedKey,
+			previousIndex: previousIndex,
+			hadPrevious:   previousIndex != 0,
+		})
+	}
+	return changes
+}
+
+// canFitMultiSet reports whether entries of the given wrapped sizes can all be
+// pushed without eviction. The check is conservative: wrap-around space and
+// queue growth up to the hard limit are honoured, so it never rejects a batch
+// that the queue would actually accept. The caller must hold s.lock.
+func (s *cacheShard) canFitMultiSet(neededSizes []int) bool {
+	q := &s.entries
+	for _, needed := range neededSizes {
+		if q.CanFit(needed) {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// applyMultiSet pushes every entry and repoints the hashmap. Keys are unique
+// within a shard transaction because SetMulti deduplicates batches up front.
+// The caller must hold s.lock. If an error is returned the shard must be
+// repaired with rollbackMultiSet.
+func (s *cacheShard) applyMultiSet(timestamp uint64, keys []string, hashedKeys []uint64, entries [][]byte) error {
+	for i, key := range keys {
+		hashedKey := hashedKeys[i]
+		if previousIndex := s.hashmap[hashedKey]; previousIndex != 0 {
+			if previousEntry, err := s.entries.Get(int(previousIndex)); err == nil {
+				resetHashFromEntry(previousEntry)
+			}
+		}
+		w := wrapEntry(timestamp, hashedKey, key, entries[i], &s.entryBuffer)
+		index, err := s.entries.Push(w)
+		if err != nil {
+			return err
+		}
+		s.hashmap[hashedKey] = uint64(index)
+	}
+	return nil
+}
+
+// rollbackMultiSet restores the hashmap indices captured by beginMultiSet.
+// Entries pushed by the aborted transaction stay in the queue as dead space,
+// the same way an ordinary overwrite leaves the previous entry behind. The
+// caller must hold s.lock.
+func (s *cacheShard) rollbackMultiSet(changes []multiSetChange) {
+	for _, change := range changes {
+		if change.hadPrevious {
+			if previousEntry, err := s.entries.Get(int(change.previousIndex)); err == nil {
+				binary.LittleEndian.PutUint64(previousEntry[timestampSizeInBytes:], change.hashedKey)
+			}
+			s.hashmap[change.hashedKey] = change.previousIndex
+		} else {
+			delete(s.hashmap, change.hashedKey)
 		}
 	}
 }

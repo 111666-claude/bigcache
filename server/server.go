@@ -75,7 +75,9 @@ func main() {
 
 	logger.Print("cache initialised.")
 
-	// let the middleware log.
+	// let the middleware log. The batch endpoint is registered first so it is
+	// not shadowed by the cache path prefix.
+	http.Handle(batchPutPath, serviceLoader(http.HandlerFunc(batchPutHandler), requestMetrics(logger)))
 	http.Handle(cacheClearPath, serviceLoader(cacheClearHandler(), requestMetrics(logger)))
 	http.Handle(cachePath, serviceLoader(cacheIndexHandler(), requestMetrics(logger)))
 	http.Handle(statsPath, serviceLoader(statsIndexHandler(), requestMetrics(logger)))

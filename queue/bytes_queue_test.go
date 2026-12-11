@@ -611,3 +611,43 @@ func objectsAreEqual(expected, actual interface{}) bool {
 	}
 	return bytes.Equal(exp, act)
 }
+
+func TestCanFitMatchesPushOutcome(t *testing.T) {
+	t.Parallel()
+
+	// A bounded queue: CanFit must be true exactly while Push still succeeds.
+	queue := NewBytesQueue(30, 50, false)
+	queue.Push(blob('a', 25))
+	queue.Push(blob('b', 5))
+
+	// The next entry would breach the hard limit: CanFit says no, and Push
+	// agrees by returning errFullQueue.
+	assertEqual(t, false, queue.CanFit(20))
+	_, err := queue.Push(blob('c', 20))
+	assertEqual(t, "Full queue. Maximum size limit reached.", err.Error())
+}
+
+func TestCanFitHonoursGrowthAndWrapAround(t *testing.T) {
+	t.Parallel()
+
+	// Unlimited queue: room can always be made, so CanFit stays true for a
+	// payload larger than the current capacity.
+	unlimited := NewBytesQueue(8, 0, false)
+	assertEqual(t, true, unlimited.CanFit(128))
+	if _, err := unlimited.Push(blob('x', 128)); err != nil {
+		t.Fatalf("Push after CanFit=true must succeed, got: %v", err)
+	}
+
+	// Bounded queue with head room: after popping the oldest entry, the space
+	// before the head is reusable via wrap-around. Use payloads small enough
+	// that entries plus their uvarint headers and the queue's start margin all
+	// fit inside the hard capacity.
+	bounded := NewBytesQueue(64, 64, false)
+	bounded.Push(blob('a', 10))
+	bounded.Push(blob('b', 10))
+	bounded.Pop()
+	assertEqual(t, true, bounded.CanFit(10))
+	if _, err := bounded.Push(blob('c', 10)); err != nil {
+		t.Fatalf("wrap-around Push after CanFit=true must succeed, got: %v", err)
+	}
+}

@@ -3,11 +3,18 @@ package bigcache
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 )
 
 const (
 	minimumEntriesInShard = 10 // Minimum number of entries in single shard
+)
+
+var (
+	// ErrEmptyKey is returned when an entry with an empty key is written
+	// to the cache.
+	ErrEmptyKey = errors.New("empty key is not allowed")
 )
 
 // BigCache is fast, concurrent, evicting cache created to keep big number of entries without impact on performance.
@@ -21,6 +28,15 @@ type BigCache struct {
 	config     Config
 	shardMask  uint64
 	close      chan struct{}
+	// txLock serialises multi-entry transactions against ordinary operations.
+	// Readers and single-key writers take a read lock and stay concurrent with
+	// each other; SetMulti takes the write lock, so during a batch every shard
+	// involved is observed either in its pre-batch or post-batch generation but
+	// never a mixture of the two.
+	txLock sync.RWMutex
+	// testHooks carries optional test-only synchronisation points; nil in
+	// production. See multiSetTestHooks.
+	testHooks *multiSetTestHooks
 }
 
 // Response will contain metadata about the entry for which GetWithInfo(key) was called
@@ -136,6 +152,8 @@ func (c *BigCache) Close() error {
 // It returns an ErrEntryNotFound when
 // no entry exists for the given key.
 func (c *BigCache) Get(key string) ([]byte, error) {
+	c.txLock.RLock()
+	defer c.txLock.RUnlock()
 	hashedKey := c.hash.Sum64(key)
 	shard := c.getShard(hashedKey)
 	return shard.get(key, hashedKey)
@@ -145,6 +163,8 @@ func (c *BigCache) Get(key string) ([]byte, error) {
 // It returns an ErrEntryNotFound when
 // no entry exists for the given key.
 func (c *BigCache) GetWithInfo(key string) ([]byte, Response, error) {
+	c.txLock.RLock()
+	defer c.txLock.RUnlock()
 	hashedKey := c.hash.Sum64(key)
 	shard := c.getShard(hashedKey)
 	return shard.getWithInfo(key, hashedKey)
@@ -152,6 +172,8 @@ func (c *BigCache) GetWithInfo(key string) ([]byte, Response, error) {
 
 // Set saves entry under the key
 func (c *BigCache) Set(key string, entry []byte) error {
+	c.txLock.RLock()
+	defer c.txLock.RUnlock()
 	hashedKey := c.hash.Sum64(key)
 	shard := c.getShard(hashedKey)
 	return shard.set(key, hashedKey, entry)
@@ -161,6 +183,8 @@ func (c *BigCache) Set(key string, entry []byte) error {
 // it will set the key (same behaviour as Set()). With Append() you can
 // concatenate multiple entries under the same key in a lock-optimized way.
 func (c *BigCache) Append(key string, entry []byte) error {
+	c.txLock.RLock()
+	defer c.txLock.RUnlock()
 	hashedKey := c.hash.Sum64(key)
 	shard := c.getShard(hashedKey)
 	return shard.append(key, hashedKey, entry)
@@ -168,6 +192,8 @@ func (c *BigCache) Append(key string, entry []byte) error {
 
 // Delete removes the key
 func (c *BigCache) Delete(key string) error {
+	c.txLock.RLock()
+	defer c.txLock.RUnlock()
 	hashedKey := c.hash.Sum64(key)
 	shard := c.getShard(hashedKey)
 	return shard.del(hashedKey)
@@ -175,6 +201,8 @@ func (c *BigCache) Delete(key string) error {
 
 // Reset empties all cache shards
 func (c *BigCache) Reset() error {
+	c.txLock.Lock()
+	defer c.txLock.Unlock()
 	for _, shard := range c.shards {
 		shard.reset(c.config)
 	}
@@ -191,6 +219,8 @@ func (c *BigCache) ResetStats() error {
 
 // Len computes the number of entries in the cache.
 func (c *BigCache) Len() int {
+	c.txLock.RLock()
+	defer c.txLock.RUnlock()
 	var len int
 	for _, shard := range c.shards {
 		len += shard.len()
@@ -200,6 +230,8 @@ func (c *BigCache) Len() int {
 
 // Capacity returns the amount of bytes stored in the cache.
 func (c *BigCache) Capacity() int {
+	c.txLock.RLock()
+	defer c.txLock.RUnlock()
 	var len int
 	for _, shard := range c.shards {
 		len += shard.capacity()
@@ -209,6 +241,8 @@ func (c *BigCache) Capacity() int {
 
 // Stats returns cache's statistics
 func (c *BigCache) Stats() Stats {
+	c.txLock.RLock()
+	defer c.txLock.RUnlock()
 	var s Stats
 	for _, shard := range c.shards {
 		tmp := shard.getStats()
@@ -223,6 +257,8 @@ func (c *BigCache) Stats() Stats {
 
 // KeyMetadata returns number of times a cached resource was requested.
 func (c *BigCache) KeyMetadata(key string) Metadata {
+	c.txLock.RLock()
+	defer c.txLock.RUnlock()
 	hashedKey := c.hash.Sum64(key)
 	shard := c.getShard(hashedKey)
 	return shard.getKeyMetadataWithLock(hashedKey)

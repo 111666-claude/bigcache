@@ -62,6 +62,10 @@ type EntryInfoIterator struct {
 // SetNext moves to next element and returns true if it exists.
 func (it *EntryInfoIterator) SetNext() bool {
 	it.mutex.Lock()
+	// Hold the transaction read lock for the duration of the step so a
+	// SetMulti batch cannot repoint shards while the iterator is walking them.
+	it.cache.txLock.RLock()
+	defer it.cache.txLock.RUnlock()
 
 	it.valid = false
 	it.currentIndex++

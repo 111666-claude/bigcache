@@ -250,6 +250,19 @@ func (q *BytesQueue) peek(index int) ([]byte, int, error) {
 	return q.array[index+n : index+int(blockSize)], int(blockSize), nil
 }
 
+// CanFit reports whether an entry of dataLength bytes can be pushed without
+// hitting the hard capacity limit. It mirrors the space checks performed by
+// Push, including wrap-around before the queue's head and growth up to
+// maxCapacity, so a true result guarantees Push will not fail with
+// errFullQueue.
+func (q *BytesQueue) CanFit(dataLength int) bool {
+	needed := getNeededSize(dataLength)
+	if q.canInsertAfterTail(needed) || q.canInsertBeforeHead(needed) {
+		return true
+	}
+	return !(q.capacity+needed >= q.maxCapacity && q.maxCapacity > 0)
+}
+
 // canInsertAfterTail returns true if it's possible to insert an entry of size of need after the tail of the queue
 func (q *BytesQueue) canInsertAfterTail(need int) bool {
 	if q.full {
