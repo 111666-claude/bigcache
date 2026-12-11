@@ -97,6 +97,22 @@ if entry, err := cache.Get("my-unique-key"); err == nil {
 
 2. `CleanWindow` is a time. After that time, all the dead entries will be deleted, but not the entries that still have life.
 
+### Closing the cache
+
+`Close` is a terminal lifecycle boundary. It waits for operations that are already
+in flight and then puts the cache in a state that cannot be re-activated:
+
+- `Set`, `Append`, `Delete`, `Reset`, `ResetStats`, `Get` and `GetWithInfo` return
+  `ErrCacheClosed` (also available as `ErrClosed`) and do not mutate the cache.
+- `Len`, `Capacity`, `Stats` and `KeyMetadata` return their zero value.
+- Iterators opened before `Close` stop yielding entries; iterators created after
+  `Close` yield nothing.
+- `Close` is idempotent and safe to call concurrently.
+- A cancelled context passed to `New` performs the same transition.
+
+Because `Close` waits for in-flight operations, do not call it from an `OnRemove*`
+callback.
+
 ## [Benchmarks](https://github.com/allegro/bigcache-bench)
 
 Three caches were compared: bigcache, [freecache](https://github.com/coocood/freecache) and map.
